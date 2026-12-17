@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -59,6 +60,54 @@ def mask_record(mask):
     ends = np.flatnonzero(edges == -1)
     return {'encoding': 'row-major-runs', 'size': [mask.shape[1], mask.shape[0]],
             'runs': np.column_stack([starts, ends-starts]).tolist()}
+
+
+# Each entry is (default, minimum, maximum). Keep a usable fallback when a
+# bundle is started without the project or while the file is being saved.
+TUNING = {
+    'irisScale': (1.065, .85, 1.2),
+    'irisFeather': (.22, .08, .5),
+    'lidFeather': (.32, .1, .8),
+    'scleraExposure': (.96, .4, 1.3),
+    'cornerShadow': (.62, 0, 1),
+    'toneTimeMs': (95, 0, 500),
+    'glintFollow': (.42, 0, 1),
+    'glintGain': (1.15, 0, 2),
+}
+
+
+class EyeTuning:
+    """Take one validated snapshot per frame, shared by both eyes."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.values = {k: spec[0] for k, spec in TUNING.items()}
+        self.stamp = None
+        self.error = None
+
+    def refresh(self):
+        try:
+            stat = self.path.stat()
+            stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            if self.stamp == stamp:
+                return
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+            if not isinstance(data, dict) or data.keys() != TUNING.keys():
+                raise ValueError('Expected all settings in settings/gaze.json')
+            for key, (_, low, high) in TUNING.items():
+                if type(data[key]) not in (float, int) or not low <= data[key] <= high:
+                    raise ValueError(f'Invalid {key}, expected {low}..{high}')
+            self.values = data
+            self.stamp = stamp
+            self.error = None
+        except (OSError, ValueError) as exc:
+            # Do not cache an interrupted write. The next frame can recover.
+            self.stamp = None
+            self.error = str(exc)
+
+
+def smoothstep(low, high, x):
+    u = np.clip((x-low)/(high-low), 0, 1)
+    return u*u*(3-2*u)
 
 
 class Calibration:
@@ -233,6 +282,8 @@ class Pipeline:
         self.strength = float(np.clip(strength,0,1))
         self.context = context
         self.intrinsics = intrinsics
+        root = Path(os.environ.get('GAZE_EFFECT_ROOT', ROOT))
+        self.tuning = EyeTuning(root/'settings/gaze.json')
         self.calibration = Calibration(calibration)
         self.neural = NeuralWarp(self.models,provider) if engine in ('neural','hybrid') else None
         self.mode = mode
@@ -535,105 +586,72 @@ class Pipeline:
         crop=e['_crop']; mask=e['_mask']; source=e['_source']; target=e['_target']
         h,w=crop.shape[:2]
         yy,xx=np.mgrid[:h,:w].astype(np.float32)
-        distance=cv2.distanceTransform(mask,cv2.DIST_L2,3)
-        alpha=np.clip((distance-.4)/max(1.2,e['_radius']*.25),0,1)
+        rad=e['_radius']
+        tune=self.tuning.values
+        distance=cv2.distanceTransform(mask,cv2.DIST_L2,5)
+        alpha=smoothstep(.4,max(1.8,rad*tune['lidFeather']),distance)
         desired=target-source
-        if np.linalg.norm(desired)<.2:
+        shift=float(np.linalg.norm(desired))
+        if shift<.2:
             self.history.pop(name,None)
             e['rendered']=False; e['renderReason']='already-on-target'; return
-        # Inverse local warp; eye corners stay fixed and the iris interior stays rigid.
-        rad=e['_radius']
-        left=np.full(h,source[0]-e['width']*.5*(w/(e['width']*1.5)),np.float32)
-        right=np.full(h,source[0]+e['width']*.5*(w/(e['width']*1.5)),np.float32)
-        for row in range(h):
-            xs=np.flatnonzero(mask[row])
-            if len(xs): left[row]=xs[0];right[row]=xs[-1]
-        mx=xx.copy();my=yy.copy()
-        for row in range(h):
-            lo,hi=left[row],right[row]
-            a=float(np.clip(target[0]-rad,lo+.5,hi-1)); b=float(np.clip(target[0]+rad,a+.25,hi-.25))
-            sa=float(np.clip(source[0]-rad,lo,hi)); sb=float(np.clip(source[0]+rad,sa,hi))
-            if hi-lo>2: mx[row]=np.interp(xx[row],[lo,a,b,hi],[lo,sa,sb,hi])
-        support=np.clip(distance/max(rad*.45,1),0,1)
-        my=yy-desired[1]*support
+        highlights=e['_highlight']
+        clean=cv2.inpaint(crop,highlights,2,cv2.INPAINT_TELEA) if highlights.any() else crop
+        source_distance=np.hypot(xx-source[0],yy-source[1])
+        target_distance=np.hypot(xx-target[0],yy-target[1])
+        result=self.synthesize_eye(clean, distance, source_distance, target_distance,
+                                   xx, yy, source, target, rad, name, dt)
+        if result is None:
+            self.history.pop(name,None)
+            e['rendered']=False; e['renderReason']='insufficient-texture'; return
+        generated, exposed, stabilized = result
         engine='geometry'
-        light=None
-        if self.neural is not None and (self.engine=='neural' or rad*.12<np.linalg.norm(desired)<rad*.65):
+        if self.neural is not None and (self.engine=='neural' or rad*.12<shift<rad*.65):
             response=self.neural.field(crop,e['_anchors'],name,desired,source)
             if response:
                 nx,ny,light,meta=response
                 e['neural']=meta
                 if meta['responseErrorPixels']<max(rad*.12,.6):
-                    mx,my=nx,ny; engine='neural'
-        # Remove tiny specular points before warping; put their original lighting back.
-        highlights=e['_highlight']
-        clean=cv2.inpaint(crop,highlights,2,cv2.INPAINT_TELEA) if highlights.any() else crop
-        warped=cv2.remap(clean,mx,my,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REFLECT_101)
-        sampled_mask=cv2.remap(mask,mx,my,cv2.INTER_NEAREST,borderMode=cv2.BORDER_CONSTANT)
-        holes=((sampled_mask==0)&(alpha>.1)).astype(np.uint8)*255
-        if holes.any():
-            warped=cv2.inpaint(warped,holes,max(2,rad*.3),cv2.INPAINT_TELEA)
-        generated=linear(warped)
-        original=linear(crop)
-        reconstructed=self.synthesize_eye(clean,mask,source,target,rad)
-        if engine=='neural':
-            # A displacement match alone cannot detect misshapen or duplicated irises.
-            target_distance=np.hypot(xx-target[0],yy-target[1])
-            source_distance=np.hypot(xx-source[0],yy-source[1])
-            src_gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
-            gen_gray=cv2.cvtColor(warped,cv2.COLOR_BGR2GRAY)
-            iris_samples=src_gray[(source_distance<rad*.65)&(mask>0)]
-            sclera_samples=src_gray[(source_distance>rad*1.2)&(alpha>.6)]
-            threshold=(percentile(iris_samples,65)+percentile(sclera_samples,65))*.5
-            dark=(gen_gray<threshold)&(alpha>.65)
-            area=int(dark.sum())
-            inside=dark&(target_distance<rad*1.2)
-            centroid=np.array([xx[inside].mean(),yy[inside].mean()]) if inside.any() else np.array([-999.,-999.])
-            spill=float((dark&(target_distance>rad*1.3)).sum()/max(1,area))
-            error=float(np.linalg.norm(centroid-target))
-            valid=spill<.08 and error<max(.5,rad*.075) and inside.sum()>math.pi*rad*rad*.38
-            e['neural'].update(photometricAccepted=bool(valid),darkSpillFraction=spill,centerErrorPixels=error)
-            if valid:
-                # Keep the reconstructed sclera and boundary lighting; use the model only inside the iris.
-                neural_mask=np.clip((rad-target_distance)/max(.8,rad*.15),0,1)[:,:,None]
-                generated=reconstructed*(1-neural_mask)+generated*neural_mask
-            else:
-                engine='geometry'
-                generated=reconstructed
-        else:
-            generated=reconstructed
-        if light is not None and engine=='neural':
-            # Learned relighting is bounded; retain native texture and local contrast.
-            lift=np.clip(light[:,:,1:2],0,.06)
-            generated=np.clip(generated+lift*(1-generated)*.35,0,1)
-        # Only reuse aligned low-frequency sclera residuals; never old iris imagery.
-        iris_destination=np.hypot(xx-target[0],yy-target[1])<rad*1.4
-        sclera=(alpha>.7)&~iris_destination&(highlights==0)
-        temporal_pixels=0
-        if name in self.history:
-            prev=self.history[name]
-            if prev['crop'].shape==crop.shape and np.linalg.norm(prev['target']-target)<rad*.6 and dt<.15:
-                gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
-                oldgray=cv2.cvtColor(prev['crop'],cv2.COLOR_BGR2GRAY)
-                back=cv2.calcOpticalFlowFarneback(gray,oldgray,None,.5,2,9,2,5,1.1,0)
-                forward=cv2.calcOpticalFlowFarneback(oldgray,gray,None,.5,2,9,2,5,1.1,0)
-                bx=xx+back[:,:,0];by=yy+back[:,:,1]
-                f=cv2.remap(forward,bx,by,cv2.INTER_LINEAR)
-                good=(np.linalg.norm(back+f,axis=2)<.8)&sclera
-                oldimage=cv2.remap(prev['crop'],bx,by,cv2.INTER_LINEAR)
-                good &= np.mean(abs(oldimage.astype(float)-crop),axis=2)<12
-                oldres=cv2.remap(prev['residual'],bx,by,cv2.INTER_LINEAR)
-                residual=generated-original
-                low=cv2.GaussianBlur(residual,(0,0),1)
-                generated += (oldres-low)*good[:,:,None]*.2
-                temporal_pixels=int(good.sum())
-        self.history[name]={'crop':crop.copy(),'target':target.copy(),
-                            'residual':cv2.GaussianBlur(generated-original,(0,0),1)}
-        # Restore the positive specular layer at its observed position. Copying
-        # whole highlighted source pixels would also retain the old dark iris
-        # around a glint, leaving dark holes in newly exposed sclera.
-        specular=np.maximum(original-linear(clean),0)*np.clip(highlights[:,:,None],0,1)
-        generated+=specular
+                    warped=cv2.remap(clean,nx,ny,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REFLECT_101)
+                    # A displacement match alone cannot detect a misshapen iris.
+                    src_gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+                    gen_gray=cv2.cvtColor(warped,cv2.COLOR_BGR2GRAY)
+                    iris_samples=src_gray[(source_distance<rad*.65)&(mask>0)]
+                    sclera_samples=src_gray[(source_distance>rad*1.2)&(alpha>.6)]
+                    threshold=(percentile(iris_samples,65)+percentile(sclera_samples,65))*.5
+                    dark=(gen_gray<threshold)&(alpha>.65)
+                    inside=dark&(target_distance<rad*1.2)
+                    centroid=np.array([xx[inside].mean(),yy[inside].mean()]) if inside.any() else np.array([-999.,-999.])
+                    spill=float((dark&(target_distance>rad*1.3)).sum()/max(1,int(dark.sum())))
+                    error=float(np.linalg.norm(centroid-target))
+                    valid=spill<.08 and error<max(.5,rad*.075) and inside.sum()>math.pi*rad*rad*.38
+                    meta.update(photometricAccepted=bool(valid),darkSpillFraction=spill,centerErrorPixels=error)
+                    if valid:
+                        # Keep the same limbus and sclera when the engine changes.
+                        support=cv2.remap(mask,nx,ny,cv2.INTER_LINEAR)
+                        weight=(1-smoothstep(.45,.85,target_distance/rad))*(support==255)
+                        lift=np.clip(light[:,:,1:2],0,.06)
+                        candidate=linear(warped)
+                        candidate+=lift*(1-candidate)*.35
+                        generated+=(candidate-generated)*(.45*weight[:,:,None])
+                        engine='neural'
+        # Move just the compact positive light component partway with the
+        # cornea. Keeping the source pixels would stamp a second dark crescent.
+        if highlights.any():
+            # A highlight on the limbus can have a bright inpainted neighbor.
+            # Use the local dark side to estimate its positive contrast.
+            floor=cv2.erode(clean,np.ones((3,3),np.uint8))
+            specular=np.maximum(linear(crop)-linear(floor),0)*highlights[:,:,None]
+            specular*=((1-smoothstep(.8,1.1,source_distance/rad))*alpha)[:,:,None]
+            glint=cv2.remap(specular,xx-desired[0]*tune['glintFollow'],
+                            yy-desired[1]*tune['glintFollow'],cv2.INTER_LINEAR)
+            generated+=glint*tune['glintGain']
+        # A tiny correction must tend smoothly to the actual input, including
+        # the iris boundary and the glint. Strength still sets the displacement.
+        alpha*=smoothstep(0,max(1.,rad*.28),shift)
+        # Leave unrelated portions of the aperture at source resolution.
+        support = 1-smoothstep(1.3,1.55,np.minimum(source_distance,target_distance)/rad)
+        alpha*=support
         generated=np.clip(generated,0,1)
         matrix=np.array(e['roiTransform'],np.float32)
         inv=cv2.invertAffineTransform(matrix)
@@ -652,68 +670,119 @@ class Pipeline:
         a*=aperture
         premult*=aperture[:,:,None]
         out[y0:y1,x0:x1]=encoded(linear(out[y0:y1,x0:x1])*(1-a[:,:,None])+premult)
-        e.update(rendered=True,renderEngine=engine,changedPixels=int((a>.05).sum()),
-                 disocclusionPixels=int((holes>0).sum()),temporalPixels=temporal_pixels)
+        e.update(rendered=True,renderEngine=engine,changedPixels=int(np.any(out[y0:y1,x0:x1]!=image[y0:y1,x0:x1],axis=2).sum()),
+                 disocclusionPixels=exposed,temporalPixels=exposed if stabilized else 0)
 
-    @staticmethod
-    def synthesize_eye(crop,mask,source,target,radius):
-        """Rotate/reproject the visible iris texture; fill only newly exposed sclera.
+    def synthesize_eye(self, crop, distance, src_dist, dst_dist, xx, yy, source, target,
+                       radius, name, dt):
+        """Rebuild the exposed sclera and transport only visible iris samples.
 
-        The sclera surface is fitted from this frame's visible sclera in linear
-        light. Missing iris samples use the opposite visible part of the same
-        iris, never skin beyond the eyelid. This is source-based reconstruction,
-        not a claim of recovering unobserved anatomical detail.
+        History is three color channels per eye. All texture, including the
+        fallback for a covered section of the iris, is from the current frame.
         """
-        h,w=crop.shape[:2]
-        yy,xx=np.mgrid[:h,:w].astype(np.float32)
-        src_dist=np.hypot(xx-source[0],yy-source[1])
-        dst_dist=np.hypot(xx-target[0],yy-target[1])
-        src=linear(crop)
-        gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
-        inside=cv2.erode(mask,np.ones((3,3),np.uint8))>0
-        visible_sclera=inside&(src_dist>radius*1.15)
-        if visible_sclera.sum()<8: return src
-        visible_sclera &= gray>percentile(gray[visible_sclera],35)
-        # Low-order illumination field, with regularization to prevent extrapolation ringing.
-        x=(xx-source[0])/w; y=(yy-source[1])/h
-        features=np.stack([np.ones_like(x),x,y,x*x,x*y,y*y],-1)
-        a=features[visible_sclera]; values=src[visible_sclera]
-        regularizer=np.diag([.001,.05,.05,.2,.2,.2])
-        coeff=np.linalg.solve(a.T@a+regularizer,a.T@values)
-        surface=features@coeff
-        surface=np.clip(surface,np.percentile(values,10,axis=0)*.88,np.percentile(values,90,axis=0)*1.04)
-        # Preserve measured texture residuals using the nearest observed sclera sample.
-        _,labels=cv2.distanceTransformWithLabels((~visible_sclera).astype(np.uint8),cv2.DIST_L2,5,labelType=cv2.DIST_LABEL_PIXEL)
-        residual=values-(features[visible_sclera]@coeff)
-        texture=residual[np.clip(labels-1,0,len(residual)-1)]
-        surface=np.clip(surface+cv2.GaussianBlur(texture,(0,0),.6)*.35,0,1)
-        aperture_distance=cv2.distanceTransform(mask,cv2.DIST_L2,3)
-        shade=.58+.42*np.clip(aperture_distance/max(radius*.8,1),0,1)**.6
-        reference_shade=float(np.median(shade[visible_sclera]))
-        surface*=np.clip(shade/max(reference_shade,.5),.6,1.05)[:,:,None]
-        erase=np.clip((radius*1.18-src_dist)/max(.8,radius*.16),0,1)*(mask>0)
-        base=src*(1-erase[:,:,None])+surface*erase[:,:,None]
-        mx=(xx-target[0]+source[0]).astype(np.float32)
-        my=(yy-target[1]+source[1]).astype(np.float32)
-        iris=cv2.remap(src,mx,my,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REFLECT_101)
-        valid=cv2.remap(inside.astype(np.uint8),mx,my,cv2.INTER_NEAREST)>0
-        opposite_x=2*source[0]-mx; opposite_y=2*source[1]-my
-        opposite=cv2.remap(src,opposite_x,opposite_y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REFLECT_101)
-        opposite_valid=cv2.remap(inside.astype(np.uint8),opposite_x,opposite_y,cv2.INTER_NEAREST)>0
-        iris=np.where((~valid&opposite_valid)[:,:,None],opposite,iris)
-        visible_iris=inside&(src_dist<radius*.85)
-        if visible_iris.any():
-            iris=np.where((~valid&~opposite_valid)[:,:,None],np.median(src[visible_iris],axis=0),iris)
-        iris_alpha=np.clip((radius*1.04-dst_dist)/max(.65,radius*.12),0,1)
-        return base*(1-iris_alpha[:,:,None])+iris*iris_alpha[:,:,None]
+        tune = self.tuning.values
+        src = linear(crop)
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        interior = distance > 1.3
+        core = interior & (src_dist < radius*.65)
+        white = interior & (src_dist > radius*1.25)
+        if white.sum() < 8 or core.sum() < 4:
+            return None
+        dark_level = percentile(gray[core], 40)
+        white_level = percentile(gray[white], 65)
+        contrast = max(white_level-dark_level, 15)
+
+        # Estimate the white in midtones, excluding both tear ducts and glints.
+        # Borrow fine variations from the other side of this eye only where
+        # that side really shows sclera. No polynomial extrapolation at corners.
+        lo, hi = np.percentile(gray[white], [25, 88])
+        samples = white & (gray >= lo) & (gray <= hi)
+        tone = np.median(src[samples if samples.any() else white], axis=0)
+        previous = self.history.get(name)
+        tau = tune['toneTimeMs']*.001
+        stabilized = (previous is not None and tau>0 and dt<.15
+                      and np.max(abs(tone-previous))<.22)
+        if stabilized:
+            tone = previous + (tone-previous)*(1-math.exp(-dt/tau))
+        self.history[name] = tone
+
+        # Model lid shadow and falloff toward the corners in eye coordinates.
+        # The nearby rim supplies a local tint, including warm tear ducts.
+        half_width = crop.shape[1]/3
+        side = np.abs(xx-crop.shape[1]*.5)/half_width
+        corner = smoothstep(.25, 1., side)
+        edge = 1-smoothstep(0, .86*radius, distance)
+        shadow = 1-tune['cornerShadow']*(.72*corner+.46*edge)
+        reflected = np.flip(src, axis=1)
+        texture = reflected-cv2.GaussianBlur(reflected,(0,0),max(.7, radius*.18))
+        confidence = np.flip(white & (gray>lo), axis=1)
+        surface = tone*tune['scleraExposure']*shadow[:,:,None]
+        surface += np.clip(texture,-.07,.07)*(.45*confidence[:,:,None])
+        rim = (distance==0).astype(np.float32)
+        sigma = max(1.,radius*.42)
+        tint = cv2.GaussianBlur(src*rim[:,:,None],(0,0),sigma)
+        tint /= np.maximum(.001,cv2.GaussianBlur(rim,(0,0),sigma))[:,:,None]
+        warmth = (.57*corner+.25*edge)*smoothstep(.25,.90,side)
+        surface += (tint-surface)*warmth[:,:,None]
+        # For a short shift an actual neighboring sample is a better color
+        # match than the illumination estimate. Normalized convolution lets
+        # this contribution disappear smoothly across a large occluded area.
+        observed = (interior & (src_dist>radius*1.1) & (gray>=lo)).astype(np.float32)
+        sigma = max(1.,radius*.38)
+        density = cv2.GaussianBlur(observed,(0,0),sigma)
+        local = cv2.GaussianBlur(src*observed[:,:,None],(0,0),sigma)
+        local /= np.maximum(.001,density)[:,:,None]
+        nearby = smoothstep(.005,.12,density)*(1-corner)
+        surface += (local-surface)*nearby[:,:,None]
+        erase = 1-smoothstep(1.,1.34,src_dist/radius)
+        base = src+(surface-src)*erase[:,:,None]
+
+        # Reject bright sclera, skin and lashes carried into the iris by the
+        # coarse circle. Reproject premultiplied colors and validity together.
+        # Same-radius samples from the opposite sector fill small occlusions.
+        scale = tune['irisScale']
+        mx = source[0] + (xx-target[0])/scale
+        my = source[1] + (yy-target[1])/scale
+        # A pink tear duct may be as dark as the iris in grayscale. Compare
+        # both luminance and chroma with the visible core before sampling it.
+        core_color = np.median(crop[core],axis=0).astype(np.float32)
+        diff = crop.astype(np.float32)-core_color
+        chroma = np.ptp(diff,axis=2)
+        valid = smoothstep(.75,2.5,distance)
+        valid *= 1-smoothstep(.13,.37,(gray-dark_level)/max(contrast,85))
+        valid *= 1-smoothstep(18.,48.,chroma)
+        valid *= 1-smoothstep(.90,1.08,src_dist/radius)
+        data = np.dstack([src*valid[:,:,None], valid])
+        primary = cv2.remap(data,mx,my,cv2.INTER_LINEAR)
+        opposite = cv2.remap(data,2*source[0]-mx,2*source[1]-my,cv2.INTER_LINEAR)
+        weighted = primary + opposite*(1-primary[:,:,3:])
+        fallback = linear(core_color)
+        iris = weighted[:,:,:3]+fallback*(1-weighted[:,:,3:])
+        feather = tune['irisFeather']*.5
+        coverage = 1-smoothstep(1-feather,1+feather,dst_dist/(radius*scale))
+        exposed = int(((erase>.5)&(coverage<.5)&interior).sum())
+        return base+(iris-base)*coverage[:,:,None], exposed, stabilized
 
     def process(self,image,frame_id,timestamp,command=None,render_mode='effect'):
         start=time.perf_counter()
+        self.tuning.refresh()
         record=self.analyze(image,frame_id,timestamp,command)
+        record['eyeTuning']=self.tuning.values
+        if self.tuning.error:
+            record['eyeTuningWarning']=self.tuning.error
         analyzed=time.perf_counter()
         out=image.copy()
         dt=1/30 if frame_id==0 else record.get('dt',1/30)
-        for name,e in record['eyes'].items(): self.render_eye(image,out,e,name,dt)
+        for name,e in record['eyes'].items():
+            self.render_eye(image,out,e,name,dt)
+            if e.get('renderReason')=='insufficient-texture':
+                # As with tracking loss, never leave a one-sided correction.
+                out=image.copy()
+                self.history.clear()
+                for eye in record['eyes'].values():
+                    eye.update(rendered=False,renderReason='insufficient-texture',changedPixels=0)
+                    eye.pop('renderEngine',None)
+                break
         record['processingMS']=(time.perf_counter()-start)*1000
         record['analysisMS']=(analyzed-start)*1000
         record['providers']=self.neural.providers if self.neural else []

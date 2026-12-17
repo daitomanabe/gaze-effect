@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -64,6 +65,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
     private var rendererView: OfflineRendererView?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu(), appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Gaze Effect Offline Renderer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+        NSApp.mainMenu = menu
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let content = OfflineRendererView(frame: NSRect(x: 0, y: 0, width: 920, height: 660))
         let window = NSWindow(
@@ -75,7 +83,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         window.title = "Gaze Effect Offline Renderer"
         window.contentMinSize = NSSize(width: 780, height: 560)
-        window.center()
+        window.setFrameAutosaveName("GazeEffectOfflineRenderer")
         window.contentView = content
         window.orderFront(nil)
 
@@ -94,6 +102,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        rendererView?.stop()
+    }
 }
 
 private final class OfflineRendererView: NSView {
@@ -110,9 +122,22 @@ private final class OfflineRendererView: NSView {
     private let logScrollView = NSScrollView()
     private let logView = NSTextView()
     private let repoRootURL: URL
+    private var renderProcess: Process?
+
+    func stop() {
+        guard let process = renderProcess, process.isRunning else { return }
+        let pid = process.processIdentifier
+        // Include the encoder only if the renderer owns a separate process group.
+        if pid > 1 && getpgid(pid) == pid {
+            killpg(pid, SIGTERM)
+        } else {
+            process.terminate()
+        }
+    }
 
     private var isRunning = false {
         didSet {
+            if !isRunning { renderProcess = nil }
             runButton.isEnabled = !isRunning
             detectorControl.isEnabled = !isRunning
             renderModePopup.isEnabled = !isRunning
@@ -382,6 +407,10 @@ private final class OfflineRendererView: NSView {
     }
 
     private func performRender(settings: RenderSettings) throws {
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Offline gaze correction and encoding")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         guard FileManager.default.fileExists(atPath: settings.inputURL.path) else {
             throw OfflineRendererError.missingInput(settings.inputURL.path)
         }
@@ -417,6 +446,7 @@ private final class OfflineRendererView: NSView {
         process.executableURL = URL(fileURLWithPath: executable)
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        environment["GAZE_EFFECT_ROOT"] = repoRootURL.path
         environment["PYTHONUNBUFFERED"] = "1"
         process.environment = environment
         process.arguments = arguments
@@ -434,9 +464,13 @@ private final class OfflineRendererView: NSView {
             self?.appendLog(message)
         }
 
-        try process.run()
+        defer { handle.readabilityHandler = nil }
+        // Serialize launch with Quit, but keep the render wait off the main thread.
+        try DispatchQueue.main.sync {
+            try process.run()
+            renderProcess = process
+        }
         process.waitUntilExit()
-        handle.readabilityHandler = nil
 
         if process.terminationStatus != 0 {
             throw OfflineRendererError.commandFailed(commandLine, process.terminationStatus)

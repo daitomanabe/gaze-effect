@@ -53,6 +53,88 @@ def panel(original,corrected,record):
     return result
 
 
+class BaselineComparison:
+    """Compare two pre-encode renders with one static crop and a shared clock."""
+    def __init__(self, report_path, source, pts, output):
+        from PIL import Image, ImageDraw, ImageFont
+
+        report = json.loads(report_path.read_text())
+        if report['sourceSHA256'] != hashlib.sha256(source.read_bytes()).hexdigest():
+            raise ValueError('Baseline was rendered from a different source')
+        if not report.get('frameDirectory'):
+            raise ValueError('The baseline must be rendered with --keep-frames')
+        self.folder = Path(report['frameDirectory'])/'effect'
+        records = Path(report['records'])
+        if (output.with_suffix('.report.json').resolve() == report_path.resolve()
+                or output.with_suffix('.frames.jsonl').resolve() == records.resolve()
+                or output.resolve() in [Path(v).resolve() for v in report['outputs'].values()]):
+            raise ValueError('Use a different output name to preserve the baseline')
+        if not self.folder.is_dir():
+            raise FileNotFoundError('Baseline PNG directory is missing')
+        bounds = []
+        with records.open() as rows:
+            for i, t in enumerate(pts):
+                row = json.loads(next(rows, '{}'))
+                if row.get('frameID') != i or abs(row['timestamp']-(t-pts[0])) > 1e-5:
+                    raise ValueError(f'Baseline frame/time mismatch at {i}')
+                for e in row['eyes'].values():
+                    bounds.extend(e['contour'])
+        if not bounds:
+            raise ValueError('No eyes in baseline for the detail crop')
+        lo, hi = np.min(bounds, axis=0), np.max(bounds, axis=0)
+        cx, cy = np.rint((lo+hi)/2).astype(int).tolist()
+        # Quantize the crop to 12:5 so both panels use an isotropic zoom.
+        unit = int(np.ceil(max((hi[0]-lo[0])/12, (hi[1]-lo[1])/5)*1.2))
+        self.detail = (cx-6*unit, cy-5*unit//2, 12*unit, 5*unit)
+        face_unit = max(60, 3*unit)
+        self.face = (cx-8*face_unit,cy-4*face_unit,16*face_unit,9*face_unit)
+        self.count = len(pts)
+        self.info = {'baselinePipelineSHA256':report['pipelineSHA256'],
+                     'faceCropXYWH':self.face, 'eyeCropXYWH':self.detail,
+                     'left':'baseline', 'right':'candidate'}
+        # Static text is rasterized once. Keep the labels outside the picture.
+        strip = Image.new('RGB',(1920,1080),(15,17,20))
+        draw = ImageDraw.Draw(strip)
+        font_dir = Path('/System/Library/Fonts')
+        japanese = next(font_dir.glob('*角* W6.ttc'),None)
+        font = ImageFont.truetype(str(japanese),32) if japanese else ImageFont.load_default(size=32)
+        small = ImageFont.truetype(str(japanese),22) if japanese else ImageFont.load_default(size=22)
+        titles = ['A    現行版','B    改善版'] if japanese else ['A    Current','B    Updated']
+        for x,title in zip((480,1440),titles):
+            draw.text((x,38),title,font=font,anchor='mm',fill=(246,246,246))
+        zoom = 960/self.detail[2]
+        detail = f'目元   {zoom:.3g}×' if japanese else f'Eye detail   {zoom:.3g}x'
+        draw.text((32,1048),detail,font=small,anchor='lm',fill=(215,218,222))
+        self.template = cv2.cvtColor(np.asarray(strip),cv2.COLOR_RGB2BGR)
+
+    @staticmethod
+    def crop(frame, rect, height):
+        x,y,w,h = rect
+        fh,fw = frame.shape[:2]
+        roi = frame[max(0,y):min(y+h,fh),max(0,x):min(x+w,fw)]
+        roi = cv2.copyMakeBorder(roi,max(0,-y),max(0,y+h-fh),
+                                 max(0,-x),max(0,x+w-fw),cv2.BORDER_CONSTANT)
+        return cv2.resize(roi,(960,height),interpolation=cv2.INTER_CUBIC if w<960 else cv2.INTER_AREA)
+
+    def panel(self, candidate, record):
+        i = record['frameID']
+        baseline = cv2.imread(str(self.folder/f'{i:06d}.png'))
+        if baseline is None or baseline.shape != candidate.shape:
+            raise ValueError(f'Baseline missing or different dimensions at frame {i}')
+        result = self.template.copy()
+        for x, frame in zip((0,960),(baseline,candidate)):
+            result[76:616,x:x+960] = self.crop(frame,self.face,540)
+            result[620:1020,x:x+960] = self.crop(frame,self.detail,400)
+        result[76:1020,958:962] = (20,17,15)
+        pos = round(210+1250*i/max(1,self.count-1))
+        cv2.line(result,(210,1050),(1460,1050),(72,70,67),2)
+        cv2.line(result,(210,1050),(pos,1050),(220,217,213),2)
+        cv2.circle(result,(pos,1050),5,(240,240,240),-1,cv2.LINE_AA)
+        label = f"{record['timestamp']:06.3f} s    /    F {i:04d}"
+        cv2.putText(result,label,(1510,1058),cv2.FONT_HERSHEY_SIMPLEX,.80,(232,230,228),1,cv2.LINE_AA)
+        return result
+
+
 def encode(folder,pts,last,source,destination,audio=True):
     durations=np.diff(pts).tolist()+[last]
     source_info=probe(source)
@@ -102,6 +184,8 @@ def main():
     ap.add_argument('--context',default='default',help='Person/camera/glasses profile key')
     ap.add_argument('--intrinsics',type=Path,help='JSON 3x3 camera matrix in source pixels')
     ap.add_argument('--comparison',action='store_true')
+    ap.add_argument('--baseline-report',type=Path,
+                    help='Compare with a previous --keep-frames report instead of the original')
     ap.add_argument('--debug-video',action='store_true')
     ap.add_argument('--keep-frames',action='store_true')
     ap.add_argument('--limit',type=int)
@@ -115,12 +199,14 @@ def main():
         last=pts[args.limit]-pts[args.limit-1]
         pts=pts[:args.limit]
     metadata=probe(args.input)
+    baseline = (BaselineComparison(args.baseline_report,args.input,pts,args.output)
+                if args.baseline_report else None)
     p=Pipeline(models=args.models,engine=args.engine,mode=args.detector,calibration=args.calibration,
                strength=args.strength,provider=args.provider,context=args.context,
                intrinsics=json.loads(args.intrinsics.read_text()) if args.intrinsics else None)
     work=Path(tempfile.mkdtemp(prefix=args.output.stem+'-frames-',dir=args.output.parent))
     variants={'effect':args.output}
-    if args.comparison: variants['comparison']=args.output.with_name(args.output.stem+'-comparison.mp4')
+    if args.comparison or baseline: variants['comparison']=args.output.with_name(args.output.stem+'-comparison.mp4')
     if args.debug_video: variants['debug']=args.output.with_name(args.output.stem+'-debug.mp4')
     for name in variants: (work/name).mkdir()
     cap=cv2.VideoCapture(str(args.input))
@@ -146,7 +232,10 @@ def main():
                 sidecar.write(json.dumps(record,allow_nan=False)+'\n')
                 records.append(record)
                 cv2.imwrite(str(work/'effect'/f'{i:06d}.png'),corrected,[cv2.IMWRITE_PNG_COMPRESSION,1])
-                if 'comparison' in variants: cv2.imwrite(str(work/'comparison'/f'{i:06d}.png'),panel(frame,corrected,record),[cv2.IMWRITE_PNG_COMPRESSION,1])
+                if 'comparison' in variants:
+                    pair=baseline.panel(corrected,record) if baseline else panel(frame,corrected,record)
+                    if not cv2.imwrite(str(work/'comparison'/f'{i:06d}.png'),pair,[cv2.IMWRITE_PNG_COMPRESSION,1]):
+                        raise OSError(f'Cannot write comparison frame {i}')
                 if 'debug' in variants: cv2.imwrite(str(work/'debug'/f'{i:06d}.png'),p.debug(frame,record),[cv2.IMWRITE_PNG_COMPRESSION,1])
                 if i%24==0: print(f'frame={i}/{len(pts)} time={t-pts[0]:.2f}s processing={record["processingMS"]:.1f}ms',flush=True)
         if not args.limit and cap.read()[0]: raise RuntimeError('Decoded more frames than timestamp manifest')
@@ -178,6 +267,7 @@ def main():
                             'Head/eye geometry uses an approximate anatomical model',
                             'This clip does not validate all identities or eyewear'],
              'records':str(records_path.resolve())}
+    if baseline: summary['comparison']=baseline.info
     atomic_json(args.output.with_suffix('.report.json'),summary)
     if not args.keep_frames: shutil.rmtree(work)
     print(f"Completed: {len(records)} frames at original timestamps",flush=True)

@@ -54,6 +54,7 @@ public final class GazePipelineBridge {
         process.standardOutput = output
         process.standardError = FileHandle.standardError
         var environment = ProcessInfo.processInfo.environment
+        environment["GAZE_EFFECT_ROOT"] = root.path
         environment["PYTHONUNBUFFERED"] = "1"
         process.environment = environment
         try process.run()

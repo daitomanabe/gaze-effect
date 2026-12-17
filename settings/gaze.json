@@ -1,0 +1,10 @@
+{
+  "irisScale": 1.065,
+  "irisFeather": 0.22,
+  "lidFeather": 0.32,
+  "scleraExposure": 0.96,
+  "cornerShadow": 0.62,
+  "toneTimeMs": 95,
+  "glintFollow": 0.42,
+  "glintGain": 1.15
+}

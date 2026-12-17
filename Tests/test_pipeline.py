@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from gaze_pipeline import Pipeline, Calibration, linear, encoded, mask_record
+from gaze_pipeline import Pipeline, Calibration, EyeTuning, linear, encoded, mask_record
 
 
 class CalibrationTests(unittest.TestCase):
@@ -85,6 +85,44 @@ class RenderingTests(unittest.TestCase):
         cap=cv2.VideoCapture(str(cls.root/'Assets/test-video-2.mp4'))
         cap.set(cv2.CAP_PROP_POS_FRAMES,108);ok,cls.image=cap.read();cap.release()
         assert ok
+
+    def test_eye_tuning_reload_is_atomic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'gaze.json'
+            tune=EyeTuning(path)
+            values=json.loads((self.root/'settings/gaze.json').read_text())
+            path.write_text(json.dumps(dict(values,glintFollow=.23)))
+            tune.refresh()
+            self.assertEqual(tune.values['glintFollow'],.23)
+            path.write_text(json.dumps(dict(values,glintFollow=.7,toneTimeMs=-1)))
+            tune.refresh()
+            self.assertIsNotNone(tune.error)
+            self.assertEqual(tune.values['glintFollow'],.23)
+            path.write_text(json.dumps(dict(values,glintFollow=.625)))
+            tune.refresh()
+            self.assertIsNone(tune.error)
+            self.assertEqual(tune.values['glintFollow'],.625)
+
+    def test_exposed_sclera_has_corner_falloff_and_iris_rejects_skin(self):
+        # A warm, partially hidden outer iris moves from the corner to center.
+        p=Pipeline(engine='geometry')
+        try:
+            yy,xx=np.mgrid[:60,:90].astype(np.float32)
+            source=np.float32([62,30])
+            target=np.float32([45,30])
+            old=np.hypot(xx-62,yy-30)
+            new=np.hypot(xx-45,yy-30)
+            distance=np.maximum(0.,np.minimum(30-abs(xx-45),12-abs(yy-30)))
+            crop=np.full((60,90,3),170,np.uint8)
+            crop[distance==0]=[70,80,120]
+            crop[old<10]=[24,15,24]
+            crop[(old<10)&(xx>65)]=[45,50,140]
+            result,_,_=p.synthesize_eye(crop,distance,old,new,xx,yy,source,target,10,'left',1/24)
+            output=encoded(result)
+            self.assertGreater(output[30,60,1],output[30,69,1]+10)
+            self.assertGreater(output[30,69,1],65)
+            self.assertLess(output[30,51,2],50)
+        finally: p.close()
 
     def test_zero_strength_is_pixel_identical(self):
         p=Pipeline(engine='geometry',strength=0)

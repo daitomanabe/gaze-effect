@@ -65,6 +65,8 @@ private final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBu
     private var dropped = 0
     private var workerFailed = false
     private var activity: NSObjectProtocol?
+    private var stopping = false
+    private var isStopping: Bool { lock.withLock { stopping } }
 
     init(view: PreviewView) {
         self.view = view
@@ -110,6 +112,7 @@ private final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBu
         }
     }
     private func configure() {
+        guard !isStopping else { return }
         do {
             guard let camera = AVCaptureDevice.default(for:.video) else { throw PipelineError.invalid("No camera available") }
             cameraID = camera.uniqueID
@@ -135,15 +138,19 @@ private final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBu
             session.startRunning()
         } catch { status(error.localizedDescription) }
     }
-    func stop() {
+    func stop(completion: @escaping () -> Void) {
+        lock.withLock { stopping = true }
         queue.async { [self] in
             if session.isRunning { session.stopRunning() }
             worker?.stop(); worker = nil
             if let activity { ProcessInfo.processInfo.endActivity(activity) }
             activity = nil
+            // AppKit may be waiting in its modal termination loop during replay.
+            RunLoop.main.perform(inModes: [.common, .modalPanel]) { completion() }
         }
     }
     func captureOutput(_ output: AVCaptureOutput,didOutput sample: CMSampleBuffer,from connection: AVCaptureConnection) {
+        guard !isStopping else { return }
         process(sample,live:true)
     }
     func captureOutput(_ output: AVCaptureOutput,didDrop sample: CMSampleBuffer,from connection: AVCaptureConnection) {
@@ -204,7 +211,8 @@ private final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBu
             let output = AVAssetReaderTrackOutput(track:track,outputSettings:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
             reader.add(output)
             guard reader.startReading() else { throw reader.error ?? PipelineError.invalid("Replay could not start") }
-            while let sample = output.copyNextSampleBuffer() { autoreleasepool { process(sample,live:false) } }
+            while !isStopping, let sample = output.copyNextSampleBuffer() { autoreleasepool { process(sample,live:false) } }
+            if isStopping { reader.cancelReading(); return }
             guard reader.status == .completed else { throw reader.error ?? PipelineError.invalid("Replay did not complete") }
             worker?.stop(); worker = nil
             if let report {
@@ -226,6 +234,12 @@ private final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBu
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
     var controller: CameraController?
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu(), appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Gaze Effect Camera Test", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+        NSApp.mainMenu = menu
+    }
     func applicationDidFinishLaunching(_ notification:Notification) {
         let view = PreviewView(frame:NSRect(x:0,y:0,width:1120,height:722))
         let window = NSWindow(contentRect:view.bounds,styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
@@ -243,7 +257,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         controller = CameraController(view:view)
         controller?.start(replay:value("--replay"),report:value("--report"))
     }
-    func applicationWillTerminate(_ notification:Notification) { controller?.stop() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller else { return .terminateNow }
+        controller.stop { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool { true }
 }
 let app = NSApplication.shared

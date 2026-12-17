@@ -53,6 +53,8 @@
 
 ## 再実行
 
+以下は収録時のコード（`ccc70db`）用。既存の圧縮前画像とレポートは比較に使用するため、現在のコードでは[別名での比較出力](natural-gaze.md#比較動画)を使う。
+
 ```sh
 .venv/bin/python3 scripts/render-gaze-video.py \
   --input Assets/test-video-2.mp4 \
