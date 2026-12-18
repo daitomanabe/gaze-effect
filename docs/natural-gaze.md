@@ -23,17 +23,28 @@
 
 ## 比較動画
 
-前の版で `--keep-frames` を指定して出力したレポート、解析記録、圧縮前のPNGを残しておく。Aはこの前回出力、Bは現在の処理結果。音声と時刻は入力素材から引き継ぐ。通常の `--comparison` だけを指定すると従来どおり左は元映像になる。
+[比較動画を見る](../demo/natural-gaze-comparison.mp4)。Aは比較時の現行版（Steady Gaze）、Bは改善版。音声と時刻は入力素材から引き継ぐ。通常の `--comparison` だけを指定すると左は元映像になる。
+
+### 手元で再現する
+
+[セットアップ](../README.md#setup) 後、リポジトリ直下で実行する。旧版のレポート、解析記録、圧縮前のPNGはGitに含まれない。まず履歴から旧版のスクリプトだけを新しい作業フォルダーに取り出し、`--keep-frames` で比較元を作る。履歴に `ccc70db` を含むクローンが必要。短く試す場合は両方に `--limit 10` を付ける。
 
 ```sh
+mkdir -p build
+run=$(mktemp -d build/gaze-ab.XXXXXX)
+git archive ccc70db scripts/gaze_pipeline.py scripts/render-gaze-video.py | tar -x -C "$run"
+.venv/bin/python3 "$run/scripts/render-gaze-video.py" \
+  --models "$PWD/Assets/models" --input Assets/test-video-2.mp4 \
+  --output "$run/steady.mp4" --keep-frames
+
 .venv/bin/python3 scripts/render-gaze-video.py \
   --input Assets/test-video-2.mp4 \
-  --output build/natural-gaze/gaze-natural.mp4 \
-  --baseline-report build/steady-gaze/gaze-effect-steady-final.report.json \
+  --output "$run/natural.mp4" \
+  --baseline-report "$run/steady.report.json" \
   --keep-frames
 ```
 
-素材のSHA-256、フレーム番号、表示時刻、画像サイズを照合する。比較用にAの全区間の目の輪郭から一つの切り出し範囲を決め、両方の圧縮前画像に同じ範囲を適用する。左右とも上段は顔、下段は目元。右下に秒数と0始まりのフレーム番号を表示する。
+比較動画は `$run/natural-comparison.mp4` に保存される。素材のSHA-256、フレーム番号、表示時刻、画像サイズを照合する。比較用にAの全区間の目の輪郭から一つの切り出し範囲を決め、両方の圧縮前画像に同じ範囲を適用する。左右とも上段は顔、下段は目元。右下に秒数と0始まりのフレーム番号を表示する。
 
 ## 今回の素材での確認
 
